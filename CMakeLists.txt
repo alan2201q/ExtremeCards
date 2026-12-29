@@ -5,18 +5,13 @@ set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64")
 if (IOS OR GEODE_TARGET_PLATFORM STREQUAL "iOS")
     set(CMAKE_OSX_ARCHITECTURES "arm64")
 endif()
-
 project(ExtremeCards VERSION 1.0.0)
 add_library(${PROJECT_NAME} SHARED src/main.cpp)
-
 if (NOT DEFINED ENV{GEODE_SDK})
     message(FATAL_ERROR "GEODE_SDK is not defined")
 endif()
 add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
-
-# Arreglo para iOS: los bindings no incluyen las cabeceras de FMOD
 if (TARGET GeodeBindings AND (IOS OR GEODE_TARGET_PLATFORM STREQUAL "iOS"))
     target_compile_options(GeodeBindings PRIVATE "SHELL:-include Geode/fmod/fmod.hpp")
 endif()
-
 setup_geode_mod(${PROJECT_NAME})

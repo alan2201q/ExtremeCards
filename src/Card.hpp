@@ -118,8 +118,9 @@ class CardNode : public CCNode {
 
     std::string nextURL() {
         auto base = fmt::format("https://levelthumbs.prevter.me/thumbnail/{}", m_level.levelID);
-        if (m_stage == 0) { ++m_stage; return base; }
-        if (m_stage == 1) { ++m_stage; return base + "/small"; }
+        // Small (640x360) is enough for a card and downloads much faster
+        if (m_stage == 0) { ++m_stage; return base + "/small"; }
+        if (m_stage == 1) { ++m_stage; return base; }
         auto yt = youtubeID(m_level.video);
         if (m_stage == 2 && !yt.empty()) {
             ++m_stage;
@@ -128,16 +129,31 @@ class CardNode : public CCNode {
         return "";
     }
 
+    std::filesystem::path thumbPath() {
+        auto dir = Mod::get()->getSaveDir() / "thumbs";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        return dir / fmt::format("{}.img", m_level.levelID);
+    }
+
     void load() {
         if (m_hasArt || m_busy) return;
         auto it = artCache().find(m_level.levelID);
         if (it != artCache().end()) return showArt(it->second);
+        // Thumbnails are kept on disk so later openings are instant
+        if (m_stage == 0) {
+            auto saved = utils::file::readBinary(thumbPath());
+            if (saved.isOk() && decode(saved.unwrap())) return;
+        }
         auto url = nextURL();
         if (url.empty()) return;
         m_busy = true;
         m_image.spawn(web::WebRequest().timeout(std::chrono::seconds(15)).get(url), [this](web::WebResponse res) {
             m_busy = false;
-            if (res.ok() && decode(res.data())) return;
+            if (res.ok() && decode(res.data())) {
+                (void)utils::file::writeBinary(thumbPath(), res.data());
+                return;
+            }
             Loader::get()->queueInMainThread([self = Ref(this)] { self->load(); });
         });
     }
@@ -166,7 +182,7 @@ class CardNode : public CCNode {
             auto ch = [&](float v) { return static_cast<GLubyte>(std::clamp(v * boost * .7f + gray * .3f, 0.f, 230.f)); };
             bool sharp = Mod::get()->getSettingValue<int64_t>("blur") == 0;
             Art art { texture, sharp ? texture : blurTexture(image), {ch(ar), ch(ag), ch(ab)}, lum > 125.f };
-            if (artCache().size() > 24) artCache().clear();
+            if (artCache().size() > 30) artCache().clear();
             artCache()[m_level.levelID] = art;
             showArt(art);
         }
@@ -236,7 +252,12 @@ class CardNode : public CCNode {
 
     void drawInfo() {
         m_info->removeAllChildren();
-        if (!m_level.detailed) return;
+        if (!m_level.detailed) {
+            auto wait = text(tr(Txt::Loading), "bigFont.fnt", 10, 120);
+            wait->setPosition({0, -60});
+            m_info->addChild(wait);
+            return;
+        }
         auto plate = roundRect(146, 74, 8, plateColor(), .6f, rgba(m_accent, .9f));
         plate->setPosition({0, -71});
         m_info->addChild(plate);

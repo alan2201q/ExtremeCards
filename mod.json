@@ -6,7 +6,7 @@
     "mac": "2.2081",
     "ios": "2.2081"
   },
-  "version": "v1.2.0",
+  "version": "v1.3.0",
   "id": "tuusuario.extremecards",
   "name": "ExtremeCards",
   "developer": "TuUsuario",
@@ -30,6 +30,17 @@
       "type": "int",
       "name": "Background blur",
       "default": 40,
+      "min": 0,
+      "max": 100,
+      "control": {
+        "slider": true,
+        "input": true
+      }
+    },
+    "music-volume": {
+      "type": "int",
+      "name": "Music volume",
+      "default": 60,
       "min": 0,
       "max": 100,
       "control": {

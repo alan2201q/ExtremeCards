@@ -2,8 +2,48 @@
 #include "Card.hpp"
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
+#include <Geode/ui/GeodeUI.hpp>
+#include <set>
 
-class CollectionPopup : public geode::Popup {
+// Cross-fading player on its own FMOD channels
+struct MusicFader {
+    struct Track { FMOD::Sound* sound; FMOD::Channel* channel; float gain; bool out; };
+    std::vector<Track> tracks;
+    std::string current;
+
+    void play(std::string const& path) {
+        if (path == current) return;
+        for (auto& t : tracks) t.out = true;
+        current = path;
+        if (path.empty()) return;
+        auto system = FMODAudioEngine::sharedEngine()->m_system;
+        FMOD::Sound* sound = nullptr;
+        if (system->createSound(path.c_str(), FMOD_LOOP_NORMAL | FMOD_CREATESTREAM, nullptr, &sound) != FMOD_OK) return;
+        FMOD::Channel* channel = nullptr;
+        if (system->playSound(sound, nullptr, true, &channel) != FMOD_OK) { sound->release(); return; }
+        channel->setVolume(0.f);
+        channel->setPaused(false);
+        tracks.push_back({sound, channel, 0.f, false});
+    }
+    void tick(float dt, float volume) {
+        for (auto it = tracks.begin(); it != tracks.end();) {
+            it->gain = std::clamp(it->gain + (it->out ? -dt : dt) / 1.2f, 0.f, 1.f);
+            it->channel->setVolume(it->gain * volume);
+            if (it->out && it->gain <= 0.f) {
+                it->channel->stop();
+                it->sound->release();
+                it = tracks.erase(it);
+            } else ++it;
+        }
+    }
+    void stop() {
+        for (auto& t : tracks) { t.channel->stop(); t.sound->release(); }
+        tracks.clear();
+        current.clear();
+    }
+};
+
+class CollectionPopup : public geode::Popup, public LevelManagerDelegate {
     std::vector<Level> m_levels;
     std::vector<int> m_filtered;
     std::map<int, Ref<CardNode>> m_cards;
@@ -12,6 +52,15 @@ class CollectionPopup : public geode::Popup {
     CCLabelBMFont* m_status = nullptr;
     CCNode *m_back = nullptr, *m_videoFace = nullptr, *m_showFace = nullptr;
     int m_shownArt = 0;
+    MusicFader m_music;
+    std::map<int, Ref<GJGameLevel>> m_gdLevels;
+    std::set<std::string> m_refreshed;
+    std::set<int> m_songRequests;
+    int m_songFor = 0, m_pendingSong = 0, m_openWhenReady = 0, m_bgOrder = 0;
+    int64_t m_blur = 0;
+    float m_poll = 0.f;
+    bool m_wasPaused = false, m_dragging = false;
+    CCPoint m_touchStart;
     CCMenuItemSpriteExtra *m_video = nullptr, *m_showcase = nullptr;
     std::string m_query;
     async::TaskHolder<web::WebResponse> m_list, m_detail, m_creators;
@@ -48,6 +97,13 @@ class CollectionPopup : public geode::Popup {
         item->setEnabled(on);
     }
 
+    void dropOlderArt(CCNode* top) {
+        std::vector<CCNode*> old;
+        for (auto child : CCArrayExt<CCNode*>(m_back->getChildren()))
+            if (child->getZOrder() < top->getZOrder()) old.push_back(child);
+        for (auto child : old) child->removeFromParent();
+    }
+
     // Full screen blurred art of the selected level, cross-fading with a slow zoom
     void updateTheme() {
         updateLinks();
@@ -56,10 +112,6 @@ class CollectionPopup : public geode::Popup {
         auto it = artCache().find(l->levelID);
         if (it == artCache().end()) return;
         m_shownArt = l->levelID;
-        if (m_back->getChildrenCount()) for (auto old : CCArrayExt<CCSprite*>(m_back->getChildren())) {
-            old->stopAllActions();
-            old->runAction(CCSequence::create(CCDelayTime::create(.5f), CCRemoveSelf::create(), nullptr));
-        }
         auto win = CCDirector::get()->getWinSize();
         auto spr = CCSprite::createWithTexture(it->second.blur);
         auto size = spr->getContentSize();
@@ -67,11 +119,12 @@ class CollectionPopup : public geode::Popup {
         spr->setScale(scale);
         spr->setPosition(win / 2);
         spr->setOpacity(0);
-        spr->runAction(CCFadeTo::create(.5f, 255));
+        spr->runAction(CCSequence::create(CCFadeTo::create(.45f, 255),
+            CCCallFuncN::create(this, callfuncN_selector(CollectionPopup::dropOlderArt)), nullptr));
         spr->runAction(CCRepeatForever::create(CCSequence::create(
             CCEaseSineInOut::create(CCScaleTo::create(6.f, scale * 1.14f)),
             CCEaseSineInOut::create(CCScaleTo::create(6.f, scale)), nullptr)));
-        m_back->addChild(spr, static_cast<int>(m_back->getChildrenCount()));
+        m_back->addChild(spr, ++m_bgOrder);
     }
 
     bool init() override {
@@ -112,6 +165,16 @@ class CollectionPopup : public geode::Popup {
         m_showcase = button(m_showFace, {290, 22}, menu_selector(CollectionPopup::onShowcase));
         updateLinks();
 
+        auto gear = CCSprite::createWithSpriteFrameName("GJ_optionsBtn_001.png");
+        gear->setScale(.5f);
+        auto gearItem = CCMenuItemSpriteExtra::create(gear, this, menu_selector(CollectionPopup::onSettings));
+        gearItem->setPosition({442, 292});
+        m_buttonMenu->addChild(gearItem);
+        m_blur = lastBlur;
+        FMODAudioEngine::sharedEngine()->m_backgroundMusicChannel->getPaused(&m_wasPaused);
+        this->setKeyboardEnabled(true);
+        this->schedule(schedule_selector(CollectionPopup::tick));
+
         m_status = CCLabelBMFont::create(tr(Txt::Loading).c_str(), "bigFont.fnt");
         m_status->setScale(.5f);
         m_status->setPosition({230, 160});
@@ -122,7 +185,7 @@ class CollectionPopup : public geode::Popup {
 
     void fetchList() {
         auto cached = parseList(Mod::get()->getSavedValue<matjson::Value>("list-cache"));
-        if (!cached.empty()) { m_levels = std::move(cached); filter(); }
+        if (!cached.empty()) { m_levels = std::move(cached); applyDetails(); filter(); }
         m_list.spawn(web::WebRequest().timeout(std::chrono::seconds(30)).get(API), [this](web::WebResponse res) {
             auto json = res.json();
             std::vector<Level> fresh;
@@ -134,8 +197,33 @@ class CollectionPopup : public geode::Popup {
             Mod::get()->setSavedValue("list-cache", json.unwrap());
             clearCards();
             m_levels = std::move(fresh);
+            m_refreshed.clear();
+            applyDetails();
             filter();
         });
+    }
+
+    void applyDetails() {
+        auto saved = Mod::get()->getSavedValue<matjson::Value>("details");
+        for (auto& l : m_levels) {
+            if (!saved.contains(l.uuid)) continue;
+            auto const& v = saved[l.uuid];
+            l.publisher = str(v, "p"); l.verifier = str(v, "v"); l.date = str(v, "d");
+            l.video = str(v, "u"); l.firstCreator = str(v, "f");
+            l.creatorCount = v["n"].asInt().unwrapOr(0);
+            l.detailed = l.creditsLoaded = true;
+        }
+    }
+
+    void saveDetails(Level const& l) {
+        if (!l.detailed || !l.creditsLoaded) return;
+        auto saved = Mod::get()->getSavedValue<matjson::Value>("details");
+        if (!saved.isObject()) saved = matjson::Value::object();
+        auto v = matjson::Value::object();
+        v["p"] = l.publisher; v["v"] = l.verifier; v["d"] = l.date;
+        v["u"] = l.video; v["f"] = l.firstCreator; v["n"] = l.creatorCount;
+        saved[l.uuid] = v;
+        Mod::get()->setSavedValue("details", saved);
     }
 
     void clearCards() {
@@ -185,7 +273,7 @@ class CollectionPopup : public geode::Popup {
         updateTheme();
         // Debounce so fast browsing does not hit the AREDL rate limit
         this->stopActionByTag(77);
-        auto wait = CCSequence::create(CCDelayTime::create(.4f),
+        auto wait = CCSequence::create(CCDelayTime::create(.3f),
             CCCallFunc::create(this, callfunc_selector(CollectionPopup::fetchDetail)), nullptr);
         wait->setTag(77);
         this->runAction(wait);
@@ -202,19 +290,24 @@ class CollectionPopup : public geode::Popup {
         auto uuid = m_levels[i].uuid;
         // uuid check: the list may be replaced while a request is in flight
         auto valid = [this, i, uuid] { return i < static_cast<int>(m_levels.size()) && m_levels[i].uuid == uuid; };
-        if (!m_levels[i].detailed) {
+        requestSong();
+        bool stale = !m_refreshed.contains(uuid);
+        m_refreshed.insert(uuid);
+        if (stale || !m_levels[i].detailed) {
             m_detail.spawn(web::WebRequest().get(fmt::format("{}/{}", API, uuid)), [this, i, valid](web::WebResponse res) {
                 auto json = res.json();
                 if (!res.ok() || !json.isOk() || !valid()) return;
                 parseDetail(m_levels[i], json.unwrap());
+                saveDetails(m_levels[i]);
                 redraw(i);
             });
         }
-        if (!m_levels[i].creditsLoaded) {
+        if (stale || !m_levels[i].creditsLoaded) {
             m_creators.spawn(web::WebRequest().get(fmt::format("{}/{}/creators", API, uuid)), [this, i, valid](web::WebResponse res) {
                 auto json = res.json();
                 if (!res.ok() || !json.isOk() || !valid()) return;
                 parseCreators(m_levels[i], json.unwrap());
+                saveDetails(m_levels[i]);
                 redraw(i);
             });
         }
@@ -236,11 +329,159 @@ class CollectionPopup : public geode::Popup {
         return url;
     }
 
-    void onArrow(CCObject* sender) {
+    void step(int dir) {
         int n = m_filtered.size();
-        if (n < 2) return;
-        m_index = (m_index + sender->getTag() + n) % n;
+        if (n == 0) return;
+        m_openWhenReady = 0;
+        m_index = (m_index + dir + n) % n;
         layout(true);
+    }
+    void onArrow(CCObject* sender) { step(sender->getTag()); }
+    void onSettings(CCObject*) { openSettingsPopup(Mod::get()); }
+
+    void requestSong() {
+        auto l = current();
+        if (!l) return;
+        m_songFor = l->levelID;
+        m_pendingSong = 0;
+        if (m_gdLevels.contains(m_songFor)) return startSong();
+        m_music.play("");
+        auto glm = GameLevelManager::sharedState();
+        glm->m_levelManagerDelegate = this;
+        glm->getOnlineLevels(GJSearchObject::create(SearchType::Search, std::to_string(m_songFor)));
+    }
+
+    void loadLevelsFinished(CCArray* levels, char const*) override {
+        if (!levels) return;
+        for (auto level : CCArrayExt<GJGameLevel*>(levels))
+            m_gdLevels[level->m_levelID.value()] = level;
+        if (m_gdLevels.contains(m_songFor)) startSong();
+        if (m_openWhenReady && m_gdLevels.contains(m_openWhenReady)) queueOpen(m_openWhenReady);
+    }
+    void loadLevelsFailed(char const*) override {
+        if (!m_openWhenReady) return;
+        m_openWhenReady = 0;
+        if (topCard()) topCard()->place({230, 160}, 0, true);
+    }
+
+    void startSong() {
+        auto level = m_gdLevels[m_songFor];
+        if (level->m_songID == 0) {
+            std::string file = LevelTools::getAudioFileName(level->m_audioTrack);
+            std::string full = CCFileUtils::sharedFileUtils()->fullPathForFilename(file.c_str(), false);
+            m_music.play(full);
+            return;
+        }
+        m_pendingSong = level->m_songID;
+        checkSong();
+    }
+
+    // pathForSong is what Jukebox hooks, so an active NONG is played automatically
+    void checkSong() {
+        if (!m_pendingSong) return;
+        auto manager = MusicDownloadManager::sharedState();
+        std::string path = manager->pathForSong(m_pendingSong);
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec)) {
+            m_pendingSong = 0;
+            m_music.play(path);
+            return;
+        }
+        m_music.play("");
+        // Negative keys remember that the song info was already requested
+        if (manager->getSongInfoObject(m_pendingSong)) {
+            if (m_songRequests.insert(m_pendingSong).second) manager->downloadSong(m_pendingSong);
+        } else if (m_songRequests.insert(-m_pendingSong).second) {
+            manager->getSongInfo(m_pendingSong, true);
+        }
+    }
+
+    void tick(float dt) {
+        auto engine = FMODAudioEngine::sharedEngine();
+        float volume = Mod::get()->getSettingValue<int64_t>("music-volume") / 100.f;
+        engine->m_backgroundMusicChannel->setPaused(volume > 0.f ? true : m_wasPaused);
+        m_music.tick(dt, volume);
+        m_poll += dt;
+        if (m_poll > .5f) { m_poll = 0.f; checkSong(); }
+        auto blur = Mod::get()->getSettingValue<int64_t>("blur");
+        if (blur != m_blur) {
+            m_blur = blur;
+            artCache().clear();
+            clearCards();
+            m_shownArt = 0;
+            layout(false);
+        }
+    }
+
+    void onExit() override {
+        m_music.stop();
+        FMODAudioEngine::sharedEngine()->m_backgroundMusicChannel->setPaused(m_wasPaused);
+        auto glm = GameLevelManager::sharedState();
+        if (glm->m_levelManagerDelegate == this) glm->m_levelManagerDelegate = nullptr;
+        Popup::onExit();
+    }
+
+    void queueOpen(int levelID) {
+        m_openWhenReady = 0;
+        Loader::get()->queueInMainThread([self = Ref(this), levelID] {
+            if (!self->getParent() || !self->m_gdLevels.contains(levelID)) return;
+            Ref<GJGameLevel> level = self->m_gdLevels[levelID];
+            if (auto saved = GameLevelManager::sharedState()->getSavedLevel(levelID)) level = saved;
+            self->onClose(nullptr);
+            CCDirector::get()->pushScene(CCTransitionFade::create(.5f, LevelInfoLayer::scene(level, false)));
+        });
+    }
+
+    CardNode* topCard() {
+        if (m_filtered.empty()) return nullptr;
+        auto it = m_cards.find(m_filtered[m_index]);
+        return it == m_cards.end() ? nullptr : it->second.data();
+    }
+
+    bool ccTouchBegan(CCTouch* touch, CCEvent*) override {
+        m_touchStart = m_mainLayer->convertToNodeSpace(touch->getLocation());
+        m_dragging = !m_openWhenReady && topCard() && CCRect(150, 45, 160, 230).containsPoint(m_touchStart);
+        if (m_dragging) topCard()->stopAllActions();
+        return true;
+    }
+    void ccTouchMoved(CCTouch* touch, CCEvent*) override {
+        if (!m_dragging || !topCard()) return;
+        auto delta = m_mainLayer->convertToNodeSpace(touch->getLocation()) - m_touchStart;
+        topCard()->setPosition(ccp(230, 160) + delta);
+        topCard()->setRotation(delta.x * .05f);
+    }
+    void ccTouchEnded(CCTouch* touch, CCEvent*) override {
+        if (!m_dragging || !topCard()) return;
+        m_dragging = false;
+        auto delta = m_mainLayer->convertToNodeSpace(touch->getLocation()) - m_touchStart;
+        if (delta.y > 80 && delta.y > std::abs(delta.x)) {
+            if (PlayLayer::get() || LevelEditorLayer::get()) {
+                Notification::create(tr(Txt::NotHere))->show();
+            } else {
+                int id = current()->levelID;
+                topCard()->runAction(CCEaseSineInOut::create(CCMoveTo::create(.3f, {230, 480})));
+                m_openWhenReady = id;
+                if (m_gdLevels.contains(id)) queueOpen(id);
+                else {
+                    Notification::create(tr(Txt::Loading))->show();
+                    requestSong();
+                }
+                return;
+            }
+        } else if (std::abs(delta.x) > 50) {
+            return step(delta.x < 0 ? 1 : -1);
+        }
+        topCard()->place({230, 160}, 0, true);
+    }
+    void ccTouchCancelled(CCTouch*, CCEvent*) override {
+        m_dragging = false;
+        if (topCard()) topCard()->place({230, 160}, 0, true);
+    }
+
+    void keyDown(enumKeyCodes key, double timestamp) override {
+        if (key == KEY_Left) return step(-1);
+        if (key == KEY_Right) return step(1);
+        Popup::keyDown(key, timestamp);
     }
     void onVideo(CCObject*) {
         if (auto l = current()) web::openLinkInBrowser(l->video);
