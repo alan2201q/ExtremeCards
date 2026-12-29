@@ -78,6 +78,10 @@ class CollectionPopup : public geode::Popup {
         if (!Popup::init(460.f, 315.f)) return false;
         m_bgSprite->setVisible(false);
         this->setOpacity(235);
+        // Rebuild cached art if the blur setting changed
+        static int64_t lastBlur = -1;
+        auto blur = Mod::get()->getSettingValue<int64_t>("blur");
+        if (blur != lastBlur) { artCache().clear(); lastBlur = blur; }
         m_back = CCNode::create();
         this->addChild(m_back, 0);
         auto dim = CCLayerColor::create({0, 0, 0, 115});
@@ -253,4 +257,3 @@ public:
         return nullptr;
     }
 };
-
