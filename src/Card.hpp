@@ -6,7 +6,7 @@
 constexpr float CW = 160.f, CH = 230.f;
 constexpr float ANIM = .5f;
 
-struct Art { Ref<CCTexture2D> texture, blur; ccColor3B accent; bool light; };
+struct Art { Ref<CCTexture2D> texture; ccColor3B accent; bool light; };
 inline std::map<int, Art>& artCache() { static auto* c = new std::map<int, Art>(); return *c; }
 
 // CCDrawNode defaults to premultiplied blending, which turned translucent fills solid
@@ -18,6 +18,7 @@ inline CCDrawNode* drawNode() {
 
 inline CCDrawNode* roundRect(float w, float h, float r, ccColor4F fill, float border = 0.f, ccColor4F line = {0,0,0,0}) {
     std::vector<CCPoint> pts;
+    r = std::min(r, std::min(w, h) / 2.f - 1.f);
     float cx[4] = {w/2-r, -w/2+r, -w/2+r, w/2-r};
     float cy[4] = {h/2-r, h/2-r, -h/2+r, -h/2+r};
     for (int c = 0; c < 4; ++c)
@@ -70,44 +71,8 @@ inline CCNode* text(std::string const& s, std::string const& font, float height,
     return root;
 }
 
-inline CCTexture2D* blurTexture(CCImage* image) {
-    // 0 = sharp image, 100 = strongest blur
-    int amount = static_cast<int>(Mod::get()->getSettingValue<int64_t>("blur"));
-    const int W = static_cast<int>(256.f * std::pow(24.f / 256.f, amount / 100.f));
-    const int H = W * 9 / 16;
-    auto px = image->getData();
-    int step = image->hasAlpha() ? 4 : 3;
-    int iw = image->getWidth(), ih = image->getHeight();
-    std::vector<uint8_t> small(W * H * 4, 255), out(W * H * 4, 255);
-    for (int y = 0; y < H; ++y)
-        for (int x = 0; x < W; ++x)
-            for (int c = 0; c < 3; ++c) {
-                int sum = 0;
-                for (int j = 0; j < 4; ++j)
-                    for (int i = 0; i < 4; ++i) {
-                        int sx = (x * 4 + i) * iw / (W * 4), sy = (y * 4 + j) * ih / (H * 4);
-                        sum += px[(sy * iw + sx) * step + c];
-                    }
-                small[(y * W + x) * 4 + c] = sum / 16;
-            }
-    for (int y = 0; y < H; ++y)
-        for (int x = 0; x < W; ++x)
-            for (int c = 0; c < 3; ++c) {
-                int sum = 0;
-                for (int j = -1; j <= 1; ++j)
-                    for (int i = -1; i <= 1; ++i)
-                        sum += small[(std::clamp(y + j, 0, H - 1) * W + std::clamp(x + i, 0, W - 1)) * 4 + c];
-                out[(y * W + x) * 4 + c] = sum / 9;
-            }
-    auto tex = new CCTexture2D();
-    tex->initWithData(out.data(), kCCTexture2DPixelFormat_RGBA8888, W, H, CCSizeMake(W, H));
-    tex->setAntiAliasTexParameters();
-    tex->autorelease();
-    return tex;
-}
-
 class CardNode : public CCNode {
-    CCNode *m_body = nullptr, *m_art = nullptr, *m_header = nullptr, *m_info = nullptr;
+    CCNode *m_body = nullptr, *m_art = nullptr, *m_header = nullptr, *m_fx = nullptr, *m_info = nullptr;
     CCDrawNode* m_frame = nullptr;
     CCNode* m_shade = nullptr;
     async::TaskHolder<web::WebResponse> m_image;
@@ -180,8 +145,7 @@ class CardNode : public CCNode {
             // Soften saturation so the accent never overpowers the art
             float gray = lum * boost;
             auto ch = [&](float v) { return static_cast<GLubyte>(std::clamp(v * boost * .7f + gray * .3f, 0.f, 230.f)); };
-            bool sharp = Mod::get()->getSettingValue<int64_t>("blur") == 0;
-            Art art { texture, sharp ? texture : blurTexture(image), {ch(ar), ch(ag), ch(ab)}, lum > 125.f };
+            Art art { texture, {ch(ar), ch(ag), ch(ab)}, lum > 125.f };
             if (artCache().size() > 30) artCache().clear();
             artCache()[m_level.levelID] = art;
             showArt(art);
@@ -229,8 +193,127 @@ class CardNode : public CCNode {
         m_frame->addChild(node);
     }
 
+    // Tiny four point star
+    CCDrawNode* star(float size, ccColor4F color) {
+        auto n = drawNode();
+        n->drawSegment({-size, 0}, {size, 0}, .5f, color);
+        n->drawSegment({0, -size}, {0, size}, .5f, color);
+        n->drawDot({0, 0}, size * .35f, color);
+        return n;
+    }
+
+    // Top 75: a generated combination per level. 76-150: a calmer version
+    void decorate() {
+        m_fx->removeAllChildren();
+        if (m_level.position > 150) return;
+        bool epic = m_level.position <= 75;
+        int seed = m_level.levelID;
+        auto main = rgba(m_accent, 1);
+        ccColor3B alt { m_accent.b, m_accent.r, m_accent.g };
+        auto second = epic ? rgba(alt, 1) : ccc4f(.85f, .88f, .95f, 1);
+        auto art = drawNode();
+        m_fx->addChild(art);
+        for (int i = 1; i <= (epic ? 4 : 2); ++i)
+            art->addChild(roundRect(CW + i*4, CH + i*4, 12 + i*2, ccc4f(0,0,0,0), 1.2f, rgba(m_accent, .34f / i)));
+        for (int sx : {-1, 1}) for (int sy : {-1, 1}) {
+            CCPoint c {sx * (CW/2 - 5), sy * (CH/2 - 5)};
+            int kind = epic ? seed % 3 : 0;
+            if (kind == 0) {
+                art->drawSegment(c + ccp(-6, 0), c + ccp(0, 6), 1.2f, second);
+                art->drawSegment(c + ccp(0, 6), c + ccp(6, 0), 1.2f, second);
+                art->drawSegment(c + ccp(6, 0), c + ccp(0, -6), 1.2f, second);
+                art->drawSegment(c + ccp(0, -6), c + ccp(-6, 0), 1.2f, second);
+                art->drawDot(c, 2.2f, main);
+            } else if (kind == 1) {
+                for (int k = 0; k < 3; ++k)
+                    art->drawSegment(c, c + ccp(sx * (12 - k*4), sy * (2 + k*5)), 1.3f - k * .2f, second);
+            } else {
+                art->drawSegment(c + ccp(sx*4, sy*4), c + ccp(-sx*14, sy*4), 1.6f, second);
+                art->drawSegment(c + ccp(sx*4, sy*4), c + ccp(sx*4, -sy*14), 1.6f, second);
+            }
+        }
+        if (!epic) return;
+        int edge = (seed / 3) % 5;
+        for (int sx : {-1, 1}) for (int i = -3; i <= 3; ++i) {
+            CCPoint p {sx * CW/2, i * 24.f};
+            if (edge == 0) art->drawSegment(p, p + ccp(sx * (9 - std::abs(i) * 2), 0), 1.4f, main);
+            else if (edge == 1) art->drawDot(p, 2.4f, i % 2 ? main : second);
+            else if (edge == 2) {
+                art->drawSegment(p + ccp(0, 5), p + ccp(sx * 5, 0), 1, second);
+                art->drawSegment(p + ccp(sx * 5, 0), p + ccp(0, -5), 1, second);
+            } else if (edge == 3) art->drawSegment(p + ccp(0, -7), p + ccp(sx * 4, 7), 1, main);
+            else if (i % 2 == 0) art->drawSegment(p + ccp(sx*3, -8), p + ccp(sx*3, 8), 1.5f, second);
+        }
+        int peaks = 3 + (seed / 7) % 4;
+        for (int i = 0; i < peaks; ++i) {
+            float x = (i - (peaks - 1) / 2.f) * 14;
+            float h = 8 + (i == peaks / 2 ? 5 : 0);
+            art->drawSegment({x - 6, CH/2}, {x, CH/2 + h}, 1.1f, second);
+            art->drawSegment({x, CH/2 + h}, {x + 6, CH/2}, 1.1f, second);
+            art->drawDot({x, CH/2 + h}, 1.8f, main);
+        }
+        int motion = (seed / 15) % 3;
+        for (int i = 0; i < 8; ++i) {
+            auto spark = star(2.5f + (seed + i) % 3, i % 2 ? main : second);
+            float side = i % 2 ? 1.f : -1.f;
+            CCPoint home {side * (CW/2 + 3), -CH/2 + 20 + (i * 67 + seed) % 190};
+            spark->setPosition(home);
+            float time = .7f + (i % 4) * .25f;
+            CCActionInterval* go = motion == 0 ? static_cast<CCActionInterval*>(CCScaleTo::create(time, .15f))
+                : motion == 1 ? static_cast<CCActionInterval*>(CCMoveBy::create(time, {0, 16}))
+                : static_cast<CCActionInterval*>(CCMoveBy::create(time, {side * 9, 6}));
+            CCActionInterval* back = motion == 0 ? static_cast<CCActionInterval*>(CCScaleTo::create(time, 1))
+                : static_cast<CCActionInterval*>(CCMoveTo::create(time, home));
+            spark->runAction(CCRepeatForever::create(CCSequence::create(go, back, nullptr)));
+            m_fx->addChild(spark);
+        }
+    }
+
+    // Acid fire that eats the card from the inside out
+    CCDrawNode *m_hole = nullptr, *m_flame = nullptr;
+    float m_burnTime = 0.f;
+    std::function<void()> m_burnDone;
+
+    void burnTick(float dt) {
+        m_burnTime += dt;
+        float t = std::min(m_burnTime / 1.3f, 1.f);
+        m_hole->clear();
+        m_flame->clear();
+        constexpr int N = 44;
+        CCPoint pts[N];
+        for (int i = 0; i < N; ++i) {
+            float a = i * 6.2831853f / N;
+            float noise = .2f * sinf(i * 2.7f + m_level.levelID) + .12f * sinf(i * 5.3f + m_burnTime * 9);
+            float r = t * t * 185.f * (1.f + noise) + t * 8;
+            pts[i] = {cosf(a) * r, sinf(a) * r};
+        }
+        auto inside = [](CCPoint p) { return std::abs(p.x) < CW/2 && std::abs(p.y) < CH/2; };
+        auto white = ccc4f(1,1,1,1);
+        for (int i = 0; i < N; ++i) {
+            CCPoint tri[3] = {{0, 0}, pts[i], pts[(i + 1) % N]};
+            m_hole->drawPolygon(tri, 3, white, 0, white);
+            if (inside(pts[i]) && inside(pts[(i + 1) % N])) {
+                m_flame->drawSegment(pts[i], pts[(i + 1) % N], 5.f, rgba(m_accent, .35f));
+                m_flame->drawSegment(pts[i], pts[(i + 1) % N], 2.f, rgba(m_accent, 1));
+                m_flame->drawSegment(pts[i], pts[(i + 1) % N], .7f, ccc4f(1, 1, .9f, .9f));
+            }
+            // embers and acid bubbles ahead of the front
+            float life = std::fmod(m_burnTime * 1.6f + i * .137f, 1.f);
+            CCPoint ember = pts[i] * (1.f + life * .25f) + ccp(0, life * 24);
+            if (std::abs(ember.x) < CW && std::abs(ember.y) < CH)
+                m_flame->drawDot(ember, 2.6f * (1 - life), rgba(m_accent, 1 - life));
+            if (i % 4 == 0) m_hole->drawDot(pts[i] * 1.18f, 9.f * t * (1 - t) * 2, white);
+        }
+        if (t >= 1.f) {
+            this->unschedule(schedule_selector(CardNode::burnTick));
+            m_flame->clear();
+            if (m_burnDone) m_burnDone();
+        }
+    }
+
     void style() {
         m_frame->removeAllChildren();
+        decorate();
         drawPattern();
         m_frame->addChild(roundRect(CW, CH, 12, ccc4f(0,0,0,0), 1.6f, rgba(m_accent, 1)));
         m_frame->addChild(roundRect(CW - 8, CH - 8, 9, ccc4f(0,0,0,0), .4f, ccc4f(1,1,1,.3f)));
@@ -258,21 +341,18 @@ class CardNode : public CCNode {
             m_info->addChild(wait);
             return;
         }
-        auto plate = roundRect(146, 74, 8, plateColor(), .6f, rgba(m_accent, .9f));
-        plate->setPosition({0, -71});
+        auto plate = roundRect(146, 46, 8, plateColor(), .6f, rgba(m_accent, .9f));
+        plate->setPosition({0, -66});
         m_info->addChild(plate);
-        float y = -46;
+        float y = -57;
         auto row = [&](Txt key, std::string const& value, float height) {
             auto l = text(fmt::format("{}: {}", tr(key), value), "bigFont.fnt", height, 136, m_light);
             l->setPosition({0, y});
-            y -= 17;
+            y -= 19;
             m_info->addChild(l);
         };
         row(Txt::Creator, creditName(m_level), 11);
         row(Txt::Verifier, m_level.verifier.empty() ? tr(Txt::NA) : m_level.verifier, 10);
-        auto attempts = overrideValue(m_level, "attempts");
-        if (!attempts.empty()) row(Txt::Attempts, attempts, 10);
-        row(Txt::Date, m_level.date.empty() ? tr(Txt::NA) : m_level.date, 10);
     }
 
     bool init(Level const& level) {
@@ -288,12 +368,14 @@ class CardNode : public CCNode {
         m_body->addChild(m_frame, 1);
         m_art = CCNode::create();
         m_body->addChild(m_art, 2);
+        m_fx = CCNode::create();
+        m_body->addChild(m_fx, 3);
         m_header = CCNode::create();
-        m_body->addChild(m_header, 3);
+        m_body->addChild(m_header, 4);
         m_info = CCNode::create();
-        m_body->addChild(m_info, 3);
+        m_body->addChild(m_info, 4);
         m_shade = CCNode::create();
-        m_body->addChild(m_shade, 4);
+        m_body->addChild(m_shade, 5);
         style();
         load();
         return true;
@@ -301,6 +383,23 @@ class CardNode : public CCNode {
 
 public:
     std::function<void()> onArt;
+
+    void burn(std::function<void()> done) {
+        m_burnDone = std::move(done);
+        this->stopAllActions();
+        m_body->stopAllActions();
+        m_hole = drawNode();
+        auto clip = CCClippingNode::create(m_hole);
+        clip->setInverted(true);
+        m_body->retain();
+        m_body->removeFromParentAndCleanup(false);
+        clip->addChild(m_body);
+        m_body->release();
+        this->addChild(clip);
+        m_flame = drawNode();
+        this->addChild(m_flame, 1);
+        this->schedule(schedule_selector(CardNode::burnTick));
+    }
 
     static CardNode* create(Level const& level) {
         auto ret = new CardNode();
