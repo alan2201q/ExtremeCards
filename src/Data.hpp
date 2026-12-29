@@ -4,16 +4,17 @@
 #include <map>
 using namespace geode::prelude;
 
-enum class Txt { Search, Loading, Error, NoResults, Creator, Verifier, Attempts, Date, Video, Showcase, NA, More, NotHere };
+enum class Txt { Search, Loading, Error, NoResults, Creator, Verifier, Attempts, Date, Video, Showcase, NA, More, NotHere, Collection, GetSong, Getting, OpenLevel };
 
 // GD bitmap fonts have no accented letters, so every string is plain ASCII
 inline std::string tr(Txt t) {
-    static std::array<std::array<char const*, 2>, 13> const table {{
+    static std::array<std::array<char const*, 2>, 17> const table {{
         {"Search by name", "Buscar por nombre"}, {"Loading...", "Cargando..."},
         {"Could not load AREDL", "No se pudo cargar AREDL"}, {"No results", "Sin resultados"},
         {"Creator", "Creador"}, {"Verifier", "Verificador"}, {"Attempts", "Intentos"},
         {"Date", "Fecha"}, {"Verification", "Video"}, {"Showcase", "Showcase"},
-        {"N/A", "N/D"}, {"more", "mas"}, {"Not available while playing", "No disponible mientras juegas"}
+        {"N/A", "N/D"}, {"more", "mas"}, {"Not available while playing", "No disponible mientras juegas"}, {"Collection", "Coleccion"},
+        {"Get song", "Bajar cancion"}, {"Downloading...", "Bajando..."}, {"Open level", "Abrir nivel"}
     }};
     int i = Mod::get()->getSettingValue<std::string>("language") == "Spanish" ? 1 : 0;
     return table[static_cast<int>(t)][i];
