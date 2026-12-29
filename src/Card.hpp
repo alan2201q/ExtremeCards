@@ -285,7 +285,7 @@ class CardNode : public CCNode {
             float a = i * 6.2831853f / N;
             float noise = .2f * sinf(i * 2.7f + m_level.levelID) + .12f * sinf(i * 5.3f + m_burnTime * 9);
             float r = t * t * 185.f * (1.f + noise) + t * 8;
-            pts[i] = {cosf(a) * r, sinf(a) * r};
+            pts[i] = ccp(cosf(a) * r, sinf(a) * r);
         }
         auto inside = [](CCPoint p) { return std::abs(p.x) < CW/2 && std::abs(p.y) < CH/2; };
         auto white = ccc4f(1,1,1,1);
