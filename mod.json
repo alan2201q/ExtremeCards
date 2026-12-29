@@ -6,7 +6,7 @@
     "mac": "2.2081",
     "ios": "2.2081"
   },
-  "version": "v1.1.0",
+  "version": "v1.2.0",
   "id": "tuusuario.extremecards",
   "name": "ExtremeCards",
   "developer": "TuUsuario",
@@ -25,6 +25,17 @@
         "English",
         "Spanish"
       ]
+    },
+    "blur": {
+      "type": "int",
+      "name": "Background blur",
+      "default": 40,
+      "min": 0,
+      "max": 100,
+      "control": {
+        "slider": true,
+        "input": true
+      }
     }
   }
 }
