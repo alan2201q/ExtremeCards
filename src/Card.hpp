@@ -71,7 +71,10 @@ inline CCNode* text(std::string const& s, std::string const& font, float height,
 }
 
 inline CCTexture2D* blurTexture(CCImage* image) {
-    constexpr int W = 48, H = 27;
+    // 0 = sharp image, 100 = strongest blur
+    int amount = static_cast<int>(Mod::get()->getSettingValue<int64_t>("blur"));
+    const int W = static_cast<int>(256.f * std::pow(24.f / 256.f, amount / 100.f));
+    const int H = W * 9 / 16;
     auto px = image->getData();
     int step = image->hasAlpha() ? 4 : 3;
     int iw = image->getWidth(), ih = image->getHeight();
@@ -161,7 +164,8 @@ class CardNode : public CCNode {
             // Soften saturation so the accent never overpowers the art
             float gray = lum * boost;
             auto ch = [&](float v) { return static_cast<GLubyte>(std::clamp(v * boost * .7f + gray * .3f, 0.f, 230.f)); };
-            Art art { texture, blurTexture(image), {ch(ar), ch(ag), ch(ab)}, lum > 125.f };
+            bool sharp = Mod::get()->getSettingValue<int64_t>("blur") == 0;
+            Art art { texture, sharp ? texture : blurTexture(image), {ch(ar), ch(ag), ch(ab)}, lum > 125.f };
             if (artCache().size() > 24) artCache().clear();
             artCache()[m_level.levelID] = art;
             showArt(art);
@@ -324,4 +328,3 @@ public:
             CCRemoveSelf::create(), nullptr));
     }
 };
-
