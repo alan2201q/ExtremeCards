@@ -11,7 +11,7 @@ struct MusicFader {
     std::vector<Track> tracks;
     std::string current;
 
-    void play(std::string const& path) {
+    void play(std::string const& path, float offset = 0.f) {
         if (path == current) return;
         for (auto& t : tracks) t.out = true;
         current = path;
@@ -22,6 +22,12 @@ struct MusicFader {
         FMOD::Channel* channel = nullptr;
         if (system->playSound(sound, nullptr, true, &channel) != FMOD_OK) { sound->release(); return; }
         channel->setVolume(0.f);
+        unsigned int length = 0, start = static_cast<unsigned int>(std::max(offset, 0.f) * 1000);
+        sound->getLength(&length, FMOD_TIMEUNIT_MS);
+        if (start > 0 && start + 1000 < length) {
+            sound->setLoopPoints(start, FMOD_TIMEUNIT_MS, length - 1, FMOD_TIMEUNIT_MS);
+            channel->setPosition(start, FMOD_TIMEUNIT_MS);
+        }
         channel->setPaused(false);
         tracks.push_back({sound, channel, 0.f, false});
     }
@@ -57,7 +63,13 @@ class CollectionPopup : public geode::Popup, public LevelManagerDelegate {
     std::set<std::string> m_refreshed;
     std::set<int> m_songRequests;
     int m_songFor = 0, m_pendingSong = 0, m_openWhenReady = 0, m_bgOrder = 0;
-    int64_t m_blur = 0;
+    CCNode* m_songFace = nullptr;
+    CCMenuItemSpriteExtra* m_songButton = nullptr;
+    async::TaskHolder<web::WebResponse> m_offsetTask;
+    std::string m_songPath;
+    std::chrono::steady_clock::time_point m_lastTap {}, m_downloadStart {};
+    int m_taps = 0, m_songID = 0;
+    bool m_burning = false, m_burnDone = false, m_downloading = false, m_songFailed = false;
     float m_poll = 0.f;
     bool m_wasPaused = false, m_dragging = false;
     CCPoint m_touchStart;
@@ -113,7 +125,7 @@ class CollectionPopup : public geode::Popup, public LevelManagerDelegate {
         if (it == artCache().end()) return;
         m_shownArt = l->levelID;
         auto win = CCDirector::get()->getWinSize();
-        auto spr = CCSprite::createWithTexture(it->second.blur);
+        auto spr = CCSprite::createWithTexture(it->second.texture);
         auto size = spr->getContentSize();
         float scale = std::max(win.width / size.width, win.height / size.height) * 1.02f;
         spr->setScale(scale);
@@ -131,10 +143,6 @@ class CollectionPopup : public geode::Popup, public LevelManagerDelegate {
         if (!Popup::init(460.f, 315.f)) return false;
         m_bgSprite->setVisible(false);
         this->setOpacity(235);
-        // Rebuild cached art if the blur setting changed
-        static int64_t lastBlur = -1;
-        auto blur = Mod::get()->getSettingValue<int64_t>("blur");
-        if (blur != lastBlur) { artCache().clear(); lastBlur = blur; }
         m_back = CCNode::create();
         this->addChild(m_back, 0);
         auto dim = CCLayerColor::create({0, 0, 0, 115});
@@ -170,7 +178,8 @@ class CollectionPopup : public geode::Popup, public LevelManagerDelegate {
         auto gearItem = CCMenuItemSpriteExtra::create(gear, this, menu_selector(CollectionPopup::onSettings));
         gearItem->setPosition({442, 292});
         m_buttonMenu->addChild(gearItem);
-        m_blur = lastBlur;
+        m_songButton = button(m_songFace, {478, 62}, menu_selector(CollectionPopup::onSong));
+        m_songButton->setVisible(false);
         FMODAudioEngine::sharedEngine()->m_backgroundMusicChannel->getPaused(&m_wasPaused);
         this->setKeyboardEnabled(true);
         this->schedule(schedule_selector(CollectionPopup::tick));
@@ -232,6 +241,7 @@ class CollectionPopup : public geode::Popup, public LevelManagerDelegate {
     }
 
     void filter() {
+        if (m_burning) return;
         auto query = utils::string::toLower(m_query);
         m_filtered.clear();
         for (int i = 0; i < static_cast<int>(m_levels.size()); ++i)
@@ -331,7 +341,7 @@ class CollectionPopup : public geode::Popup, public LevelManagerDelegate {
 
     void step(int dir) {
         int n = m_filtered.size();
-        if (n == 0) return;
+        if (n == 0 || m_burning) return;
         m_openWhenReady = 0;
         m_index = (m_index + dir + n) % n;
         layout(true);
@@ -344,6 +354,9 @@ class CollectionPopup : public geode::Popup, public LevelManagerDelegate {
         if (!l) return;
         m_songFor = l->levelID;
         m_pendingSong = 0;
+        m_downloading = m_songFailed = false;
+        m_offsetTask.cancel();
+        paintSong(false);
         if (m_gdLevels.contains(m_songFor)) return startSong();
         m_music.play("");
         auto glm = GameLevelManager::sharedState();
@@ -356,23 +369,21 @@ class CollectionPopup : public geode::Popup, public LevelManagerDelegate {
         for (auto level : CCArrayExt<GJGameLevel*>(levels))
             m_gdLevels[level->m_levelID.value()] = level;
         if (m_gdLevels.contains(m_songFor)) startSong();
-        if (m_openWhenReady && m_gdLevels.contains(m_openWhenReady)) queueOpen(m_openWhenReady);
+        if (m_burnDone && m_openWhenReady && m_gdLevels.contains(m_openWhenReady)) queueOpen(m_openWhenReady);
     }
     void loadLevelsFailed(char const*) override {
-        if (!m_openWhenReady) return;
-        m_openWhenReady = 0;
-        if (topCard()) topCard()->place({230, 160}, 0, true);
+        if (m_burning) restoreCard();
     }
 
     void startSong() {
         auto level = m_gdLevels[m_songFor];
-        if (level->m_songID == 0) {
+        m_songID = level->m_songID;
+        if (m_songID == 0) {
             std::string file = LevelTools::getAudioFileName(level->m_audioTrack);
-            std::string full = CCFileUtils::sharedFileUtils()->fullPathForFilename(file.c_str(), false);
-            m_music.play(full);
-            return;
+            m_songPath = CCFileUtils::sharedFileUtils()->fullPathForFilename(file.c_str(), false);
+            return playWithOffset();
         }
-        m_pendingSong = level->m_songID;
+        m_pendingSong = m_songID;
         checkSong();
     }
 
@@ -384,16 +395,114 @@ class CollectionPopup : public geode::Popup, public LevelManagerDelegate {
         std::error_code ec;
         if (std::filesystem::exists(path, ec)) {
             m_pendingSong = 0;
-            m_music.play(path);
-            return;
+            m_downloading = false;
+            m_songPath = path;
+            paintSong(false);
+            return playWithOffset();
         }
         m_music.play("");
-        // Negative keys remember that the song info was already requested
-        if (manager->getSongInfoObject(m_pendingSong)) {
-            if (m_songRequests.insert(m_pendingSong).second) manager->downloadSong(m_pendingSong);
-        } else if (m_songRequests.insert(-m_pendingSong).second) {
-            manager->getSongInfo(m_pendingSong, true);
+        if (m_downloading) {
+            if (manager->getSongInfoObject(m_pendingSong) && m_songRequests.insert(m_pendingSong).second)
+                manager->downloadSong(m_pendingSong);
+            if (std::chrono::steady_clock::now() - m_downloadStart > std::chrono::seconds(30)) {
+                m_downloading = false;
+                m_songFailed = true;
+            }
         }
+        paintSong(true);
+    }
+
+    void paintSong(bool show) {
+        m_songButton->setVisible(show);
+        if (show) paint(m_songFace, m_songButton,
+            m_songFailed ? Txt::OpenLevel : m_downloading ? Txt::Getting : Txt::GetSong, !m_downloading);
+        else m_songButton->setEnabled(false);
+    }
+
+    void onSong(CCObject*) {
+        if (m_burning || !m_pendingSong) return;
+        if (m_songFailed) {
+            // The level page has the song widget, where Jukebox lets you add a NONG
+            if (!Loader::get()->isModLoaded("fleym.nongd"))
+                web::openLinkInBrowser("https://geode-sdk.org/mods/fleym.nongd");
+            else ignite();
+            return;
+        }
+        m_downloading = true;
+        m_downloadStart = std::chrono::steady_clock::now();
+        m_songRequests.erase(m_pendingSong);
+        auto manager = MusicDownloadManager::sharedState();
+        if (!manager->getSongInfoObject(m_pendingSong)) manager->getSongInfo(m_pendingSong, true);
+        checkSong();
+    }
+
+    // kA13 in the level settings is the song start offset in seconds
+    static float parseOffset(std::string const& response) {
+        auto parts = utils::string::split(response, ":");
+        for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+            if (parts[i] != "4") continue;
+            std::string data = ZipUtils::decompressString(parts[i + 1], false, 11);
+            auto header = utils::string::split(data.substr(0, data.find(';')), ",");
+            for (size_t k = 0; k + 1 < header.size(); k += 2)
+                if (header[k] == "kA13") return utils::numFromString<float>(header[k + 1]).unwrapOr(0.f);
+            return 0.f;
+        }
+        return -1.f;
+    }
+
+    void playWithOffset() {
+        int id = m_songFor;
+        auto key = std::to_string(id);
+        auto saved = Mod::get()->getSavedValue<matjson::Value>("offsets");
+        if (saved.contains(key))
+            return m_music.play(m_songPath, static_cast<float>(saved[key].asDouble().unwrapOr(0)));
+        m_music.play("");
+        auto request = web::WebRequest();
+        request.userAgent("");
+        request.timeout(std::chrono::seconds(20));
+        request.header("Content-Type", "application/x-www-form-urlencoded");
+        request.bodyString(fmt::format("levelID={}&secret=Wmfd2893gb7", id));
+        m_offsetTask.spawn(request.post("https://www.boomlings.com/database/downloadGJLevel22.php"),
+            [this, id, key](web::WebResponse res) {
+                float offset = res.ok() ? parseOffset(res.string().unwrapOr("")) : -1.f;
+                if (offset >= 0.f) {
+                    auto all = Mod::get()->getSavedValue<matjson::Value>("offsets");
+                    if (!all.isObject()) all = matjson::Value::object();
+                    all[key] = static_cast<double>(offset);
+                    Mod::get()->setSavedValue("offsets", all);
+                }
+                if (m_songFor == id) m_music.play(m_songPath, std::max(offset, 0.f));
+            });
+    }
+
+    // Triple tap: burn the card, then open the level
+    void ignite() {
+        auto card = topCard();
+        if (!card || m_burning) return;
+        if (PlayLayer::get() || LevelEditorLayer::get())
+            return Notification::create(tr(Txt::NotHere))->show();
+        int id = current()->levelID;
+        m_burning = true;
+        m_burnDone = false;
+        m_openWhenReady = id;
+        if (!m_gdLevels.contains(id)) requestLevel(id);
+        card->burn([this, id] {
+            m_burnDone = true;
+            if (m_gdLevels.contains(id)) queueOpen(id);
+        });
+    }
+
+    void requestLevel(int id) {
+        auto glm = GameLevelManager::sharedState();
+        glm->m_levelManagerDelegate = this;
+        glm->getOnlineLevels(GJSearchObject::create(SearchType::Search, std::to_string(id)));
+    }
+
+    void restoreCard() {
+        m_burning = false;
+        m_openWhenReady = 0;
+        clearCards();
+        layout(false);
     }
 
     void tick(float dt) {
@@ -403,14 +512,6 @@ class CollectionPopup : public geode::Popup, public LevelManagerDelegate {
         m_music.tick(dt, volume);
         m_poll += dt;
         if (m_poll > .5f) { m_poll = 0.f; checkSong(); }
-        auto blur = Mod::get()->getSettingValue<int64_t>("blur");
-        if (blur != m_blur) {
-            m_blur = blur;
-            artCache().clear();
-            clearCards();
-            m_shownArt = 0;
-            layout(false);
-        }
     }
 
     void onExit() override {
@@ -440,7 +541,7 @@ class CollectionPopup : public geode::Popup, public LevelManagerDelegate {
 
     bool ccTouchBegan(CCTouch* touch, CCEvent*) override {
         m_touchStart = m_mainLayer->convertToNodeSpace(touch->getLocation());
-        m_dragging = !m_openWhenReady && topCard() && CCRect(150, 45, 160, 230).containsPoint(m_touchStart);
+        m_dragging = !m_burning && topCard() && CCRect(150, 45, 160, 230).containsPoint(m_touchStart);
         if (m_dragging) topCard()->stopAllActions();
         return true;
     }
@@ -454,24 +555,14 @@ class CollectionPopup : public geode::Popup, public LevelManagerDelegate {
         if (!m_dragging || !topCard()) return;
         m_dragging = false;
         auto delta = m_mainLayer->convertToNodeSpace(touch->getLocation()) - m_touchStart;
-        if (delta.y > 80 && delta.y > std::abs(delta.x)) {
-            if (PlayLayer::get() || LevelEditorLayer::get()) {
-                Notification::create(tr(Txt::NotHere))->show();
-            } else {
-                int id = current()->levelID;
-                topCard()->runAction(CCEaseSineInOut::create(CCMoveTo::create(.3f, {230, 480})));
-                m_openWhenReady = id;
-                if (m_gdLevels.contains(id)) queueOpen(id);
-                else {
-                    Notification::create(tr(Txt::Loading))->show();
-                    requestSong();
-                }
-                return;
-            }
-        } else if (std::abs(delta.x) > 50) {
-            return step(delta.x < 0 ? 1 : -1);
-        }
+        if (std::abs(delta.x) > 50) return step(delta.x < 0 ? 1 : -1);
         topCard()->place({230, 160}, 0, true);
+        if (std::abs(delta.x) < 10 && std::abs(delta.y) < 10) {
+            auto now = std::chrono::steady_clock::now();
+            m_taps = now - m_lastTap < std::chrono::milliseconds(600) ? m_taps + 1 : 1;
+            m_lastTap = now;
+            if (m_taps >= 3) { m_taps = 0; ignite(); }
+        }
     }
     void ccTouchCancelled(CCTouch*, CCEvent*) override {
         m_dragging = false;
