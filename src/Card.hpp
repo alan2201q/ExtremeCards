@@ -78,7 +78,7 @@ inline CCTexture2D* blurTexture(CCImage* image) {
     auto px = image->getData();
     int step = image->hasAlpha() ? 4 : 3;
     int iw = image->getWidth(), ih = image->getHeight();
-    std::vector<uint8_t> smallBuffer(W * H * 4, 255), out(W * H * 4, 255);
+    std::vector<uint8_t> small(W * H * 4, 255), out(W * H * 4, 255);
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x)
             for (int c = 0; c < 3; ++c) {
@@ -88,7 +88,7 @@ inline CCTexture2D* blurTexture(CCImage* image) {
                         int sx = (x * 4 + i) * iw / (W * 4), sy = (y * 4 + j) * ih / (H * 4);
                         sum += px[(sy * iw + sx) * step + c];
                     }
-                smallBuffer[(y * W + x) * 4 + c] = sum / 16;
+                small[(y * W + x) * 4 + c] = sum / 16;
             }
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x)
@@ -96,7 +96,7 @@ inline CCTexture2D* blurTexture(CCImage* image) {
                 int sum = 0;
                 for (int j = -1; j <= 1; ++j)
                     for (int i = -1; i <= 1; ++i)
-                        sum += smallBuffer[(std::clamp(y + j, 0, H - 1) * W + std::clamp(x + i, 0, W - 1)) * 4 + c];
+                        sum += small[(std::clamp(y + j, 0, H - 1) * W + std::clamp(x + i, 0, W - 1)) * 4 + c];
                 out[(y * W + x) * 4 + c] = sum / 9;
             }
     auto tex = new CCTexture2D();
