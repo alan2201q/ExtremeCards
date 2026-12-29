@@ -1,18 +1,30 @@
 {
   "geode": "5.11.2",
-  "gd": { "win": "2.2081", "android": "2.2081", "mac": "2.2081", "ios": "2.2081" },
-  "version": "v1.0.0",
+  "gd": {
+    "win": "2.2081",
+    "android": "2.2081",
+    "mac": "2.2081",
+    "ios": "2.2081"
+  },
+  "version": "v1.1.0",
   "id": "tuusuario.extremecards",
   "name": "ExtremeCards",
   "developer": "TuUsuario",
   "description": "Collectible cards for every AREDL Extreme Demon.",
-  "resources": { "files": ["resources/overrides.json"] },
+  "resources": {
+    "files": [
+      "resources/overrides.json"
+    ]
+  },
   "settings": {
     "language": {
       "type": "string",
-      "name": "Language / Idioma / Язык",
+      "name": "Language",
       "default": "English",
-      "one-of": ["English", "Español", "Русский"]
+      "one-of": [
+        "English",
+        "Spanish"
+      ]
     }
   }
 }
