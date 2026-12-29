@@ -105,4 +105,3 @@ inline std::string youtubeID(std::string const& url) {
     }
     return "";
 }
-
